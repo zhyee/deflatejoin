@@ -14,10 +14,10 @@ func ConcatGzipWithOptions(w io.Writer, opts Options, inputs ...io.Reader) error
 	return concat(w, gzipFormat, opts, inputs)
 }
 
-// NewGzipReader reads and validates all gzip members in r. Close releases native
-// memory without closing r. Reading to EOF is required to validate all trailers.
-// The returned reader implements io.WriterTo for direct buffered writes via
-// io.Copy. A reader must not be used concurrently, including Read, WriteTo and Close.
+// NewGzipReader reads and validates all gzip members in r. Close returns the
+// decoder and buffers to the pool without closing r. Read to EOF to validate
+// all trailers. The reader implements io.WriterTo for direct buffered writes
+// via io.Copy. Read, WriteTo and Close must not be called concurrently.
 func NewGzipReader(r io.Reader) (io.ReadCloser, error) {
 	return NewGzipReaderWithOptions(r, Options{})
 }
@@ -27,5 +27,5 @@ func NewGzipReaderWithOptions(r io.Reader, opts Options) (io.ReadCloser, error) 
 	return newReader(r, gzipFormat, opts)
 }
 
-// CGOTest is retained for compatibility.
+// CGOTest is a no-op retained for compatibility.
 func CGOTest() {}

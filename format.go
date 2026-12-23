@@ -1,15 +1,14 @@
 package dfjoin
 
 import (
+	"bytes"
 	"compress/gzip"
 	stdzlib "compress/zlib"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
-	"hash/adler32"
-	"hash/crc32"
-	"io"
+
+	zlib "github.com/zhyee/zlib-go"
 )
 
 var (
@@ -29,24 +28,44 @@ const (
 	gzipFormat streamFormat = true
 )
 
-func (f streamFormat) digest() hash.Hash32 {
+func (f streamFormat) initialSum() uint32 {
 	if f == gzipFormat {
-		return crc32.NewIEEE()
+		return 0
 	}
-	return adler32.New()
+	return 1
 }
+
+func (f streamFormat) updateSum(sum uint32, p []byte) uint32 {
+	if f == gzipFormat {
+		return zlib.UpdateCRC32(sum, p)
+	}
+	return zlib.UpdateAdler32(sum, p)
+}
+
+var (
+	gzipHeader = [...]byte{31, 139, 8, 0, 0, 0, 0, 0, 0, 255}
+	zlibHeader = [...]byte{120, 156}
+)
 
 func (f streamFormat) header() []byte {
 	if f == gzipFormat {
-		return []byte{31, 139, 8, 0, 0, 0, 0, 0, 0, 255}
+		return gzipHeader[:]
 	}
-	return []byte{120, 156}
+	return zlibHeader[:]
 }
 
 type headerReader struct {
 	in    *compressedInput
 	count int64
 	crc   uint32
+	fhcrc bool
+}
+
+func (h *headerReader) account(p []byte) {
+	h.count += int64(len(p))
+	if h.fhcrc {
+		h.crc = zlib.UpdateCRC32(h.crc, p)
+	}
 }
 
 func (h *headerReader) read(p []byte) error {
@@ -54,34 +73,51 @@ func (h *headerReader) read(p []byte) error {
 	if limit > 0 && int64(len(p)) > limit-h.count {
 		return ErrLimitExceeded
 	}
-	n, err := io.ReadFull(h.in, p)
-	h.count += int64(n)
-	h.crc = crc32.Update(h.crc, crc32.IEEETable, p[:n])
-	return required(err)
+	if err := h.in.readFull(p); err != nil {
+		return err
+	}
+	h.account(p)
+	return nil
 }
 
 func (h *headerReader) skip(n int) error {
-	var scratch [256]byte
+	in := h.in
+	if limit := in.budget.MaxHeaderBytes; limit > 0 && int64(n) > limit-h.count {
+		return ErrLimitExceeded
+	}
 	for n > 0 {
-		count := len(scratch)
-		if n < count {
-			count = n
+		if err := in.ensure(); err != nil {
+			return required(err)
 		}
-		if err := h.read(scratch[:count]); err != nil {
-			return err
-		}
+		count := min(n, in.end-in.pos)
+		h.account(in.data[in.pos : in.pos+count])
+		in.pos += count
 		n -= count
 	}
 	return nil
 }
 
 func (h *headerReader) text() error {
-	var b [1]byte
+	in := h.in
+	limit := in.budget.MaxHeaderBytes
 	for {
-		if err := h.read(b[:]); err != nil {
-			return err
+		if limit > 0 && h.count >= limit {
+			return ErrLimitExceeded
 		}
-		if b[0] == 0 {
+		if err := in.ensure(); err != nil {
+			return required(err)
+		}
+		p := in.data[in.pos:in.end]
+		if limit > 0 && int64(len(p)) > limit-h.count {
+			p = p[:limit-h.count]
+		}
+		end := bytes.IndexByte(p, 0)
+		if end >= 0 {
+			p = p[:end+1]
+		}
+		in.pos += len(p)
+		h.account(p)
+		if end >= 0 {
 			return nil
 		}
 	}
@@ -92,13 +128,13 @@ func (f streamFormat) readHeader(in *compressedInput) error {
 		return err
 	}
 	h := headerReader{in: in}
+	p := in.scratch[:]
 	in.windowBits = 15
 	if f == zlibFormat {
-		var p [2]byte
-		if err := h.read(p[:]); err != nil {
+		if err := h.read(p[:2]); err != nil {
 			return err
 		}
-		if p[0]&15 != 8 || p[0]>>4 > 7 || binary.BigEndian.Uint16(p[:])%31 != 0 {
+		if p[0]&15 != 8 || p[0]>>4 > 7 || binary.BigEndian.Uint16(p[:2])%31 != 0 {
 			return ErrZlibHeader
 		}
 		if p[1]&32 != 0 {
@@ -107,14 +143,17 @@ func (f streamFormat) readHeader(in *compressedInput) error {
 		in.windowBits = 8 + int(p[0]>>4)
 		return nil
 	}
-	var p [10]byte
-	if err := h.read(p[:]); err != nil {
+	if err := h.read(p); err != nil {
 		return err
 	}
 	if p[0] != 31 || p[1] != 139 || p[2] != 8 || p[3]&0xe0 != 0 {
 		return ErrHeader
 	}
 	flags := p[3]
+	if flags&2 != 0 {
+		h.fhcrc = true
+		h.crc = zlib.CRC32(p)
+	}
 	if flags&4 != 0 {
 		if err := h.read(p[:2]); err != nil {
 			return err
@@ -133,32 +172,32 @@ func (f streamFormat) readHeader(in *compressedInput) error {
 			return err
 		}
 	}
-	if flags&2 != 0 {
-		want := uint16(h.crc)
+	if h.fhcrc {
+		h.fhcrc = false
 		if err := h.read(p[:2]); err != nil {
 			return err
 		}
-		if binary.LittleEndian.Uint16(p[:2]) != want {
+		if binary.LittleEndian.Uint16(p[:2]) != uint16(h.crc) {
 			return ErrHeader
 		}
 	}
 	return nil
 }
 
-func (f streamFormat) readTrailer(in *compressedInput, sum uint32, size int64) error {
+func (f streamFormat) readTrailer(in *compressedInput, sum, size uint32) error {
 	var p [8]byte
 	n := 4
 	if f == gzipFormat {
 		n = 8
 	}
-	if _, err := io.ReadFull(in, p[:n]); err != nil {
-		return fmt.Errorf("read trailer: %w", required(err))
+	if err := in.readFull(p[:n]); err != nil {
+		return fmt.Errorf("read trailer: %w", err)
 	}
 	if f == gzipFormat {
 		if binary.LittleEndian.Uint32(p[:4]) != sum {
 			return ErrChecksum
 		}
-		if binary.LittleEndian.Uint32(p[4:]) != uint32(size) {
+		if binary.LittleEndian.Uint32(p[4:]) != size {
 			return ErrCheckSize
 		}
 	} else if binary.BigEndian.Uint32(p[:4]) != sum {
@@ -167,14 +206,10 @@ func (f streamFormat) readTrailer(in *compressedInput, sum uint32, size int64) e
 	return nil
 }
 
-func (f streamFormat) trailer(sum, size uint32) []byte {
+func (f streamFormat) appendTrailer(p []byte, sum, size uint32) []byte {
 	if f == gzipFormat {
-		p := make([]byte, 8)
-		binary.LittleEndian.PutUint32(p[:4], sum)
-		binary.LittleEndian.PutUint32(p[4:], size)
-		return p
+		p = binary.LittleEndian.AppendUint32(p, sum)
+		return binary.LittleEndian.AppendUint32(p, size)
 	}
-	p := make([]byte, 4)
-	binary.BigEndian.PutUint32(p, sum)
-	return p
+	return binary.BigEndian.AppendUint32(p, sum)
 }

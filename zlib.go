@@ -15,10 +15,10 @@ func ConcatZlibWithOptions(w io.Writer, opts Options, inputs ...io.Reader) error
 }
 
 // NewZlibReader reads and validates one zlib stream. Preset dictionaries are not
-// supported. It may read ahead in r. Close releases native memory without
-// closing r. Read to EOF to validate the checksum. The returned reader implements
-// io.WriterTo for direct buffered writes via io.Copy. Read, WriteTo and Close
-// must not be called concurrently.
+// supported. It may read ahead in r. Close returns the decoder and buffers to
+// the pool without closing r. Read to EOF to validate the checksum. The reader
+// implements io.WriterTo for direct buffered writes via io.Copy. Read, WriteTo
+// and Close must not be called concurrently.
 func NewZlibReader(r io.Reader) (io.ReadCloser, error) {
 	return NewZlibReaderWithOptions(r, Options{})
 }

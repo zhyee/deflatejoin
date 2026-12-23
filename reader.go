@@ -3,48 +3,38 @@ package dfjoin
 import (
 	"errors"
 	"fmt"
-	"hash"
 	"io"
+
+	zlib "github.com/zhyee/zlib-go"
 )
 
 type streamReader struct {
-	*nativeStream
-	format                  streamFormat
-	digest                  hash.Hash32
-	size                    int64
-	offset, available       int
-	bodyDone, drain, closed bool
-	err                     error
+	*stream
+	format            streamFormat
+	sum               uint32
+	size              uint64
+	offset, available int
+	bodyDone, drain   bool
+	err               error
 }
 
 var _ io.WriterTo = (*streamReader)(nil)
 
 func newReader(r io.Reader, format streamFormat, opts Options) (io.ReadCloser, error) {
-	b, err := newBudget(opts)
+	s, err := acquireStream(r, opts)
 	if err != nil {
 		return nil, err
 	}
-	if err = b.check(); err != nil {
-		return nil, err
-	}
-	s, err := newNative(r, b)
-	if err != nil {
-		return nil, err
-	}
-	if err = format.readHeader(&s.input); err != nil {
-		s.Close()
+	if err = s.startMember(format); err != nil {
+		s.release()
 		return nil, fmt.Errorf("read header: %w", err)
 	}
-	if err = s.reset(); err != nil {
-		s.Close()
-		return nil, err
-	}
-	return &streamReader{nativeStream: s, format: format, digest: format.digest()}, nil
+	return &streamReader{stream: s, format: format, sum: format.initialSum()}, nil
 }
 
 func (r *streamReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
-		if r.closed {
+		if r.stream == nil {
 			return 0, ErrClosed
 		}
 		return 0, nil
@@ -57,7 +47,7 @@ func (r *streamReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// WriteTo writes the remaining decompressed data directly from the native
+// WriteTo writes the remaining decompressed data directly from the pooled
 // output buffer. It returns nil at EOF after validating all trailers. A writer
 // error leaves any unwritten data available for subsequent Read or WriteTo
 // calls. WriteTo does not close either the reader or the writer.
@@ -69,7 +59,7 @@ func (r *streamReader) WriteTo(w io.Writer) (written int64, err error) {
 			}
 			return written, err
 		}
-		p := r.output[r.offset:r.available]
+		p := r.output[r.offset:r.available:r.available]
 		n, err := w.Write(p)
 		if n < 0 || n > len(p) {
 			if err == nil {
@@ -91,7 +81,7 @@ func (r *streamReader) WriteTo(w io.Writer) (written int64, err error) {
 // fill preserves unread output and only decodes again once it is consumed.
 // Read and WriteTo share terminal errors, cancellation and member validation.
 func (r *streamReader) fill() error {
-	if r.closed {
+	if r.stream == nil {
 		return ErrClosed
 	}
 	for {
@@ -111,7 +101,7 @@ func (r *streamReader) fill() error {
 			return r.err
 		}
 		if r.bodyDone {
-			if err := r.format.readTrailer(&r.input, r.digest.Sum32(), r.size); err != nil {
+			if err := r.format.readTrailer(&r.input, r.sum, uint32(r.size)); err != nil {
 				r.err = err
 				continue
 			}
@@ -123,15 +113,11 @@ func (r *streamReader) fill() error {
 				r.err = err
 				continue
 			}
-			if err := r.format.readHeader(&r.input); err != nil {
+			if err := r.startMember(r.format); err != nil {
 				r.err = err
 				continue
 			}
-			if err := r.reset(); err != nil {
-				r.err = err
-				continue
-			}
-			r.digest.Reset()
+			r.sum = r.format.initialSum()
 			r.size = 0
 			r.bodyDone, r.drain = false, false
 		}
@@ -141,29 +127,26 @@ func (r *streamReader) fill() error {
 				continue
 			}
 		}
-		n, _, last, full, _, err := r.step(false)
-		r.drain = full
-		if errors.Is(err, io.ErrNoProgress) && r.input.pos == r.input.end {
-			r.drain = false
-			continue
-		}
+		result, err := r.step(zlib.NoFlush)
+		r.drain = result.NeedOutput
+		n := result.Produced
+		r.size += uint64(n)
 		if ex := r.input.budget.add(n); ex != nil {
 			r.err = ex
 			continue
 		}
-		r.digest.Write(r.output[:n])
-		r.size += int64(n)
+		r.sum = r.format.updateSum(r.sum, r.output[:n])
 		r.offset, r.available = 0, n
-		r.bodyDone, r.err = last, err
+		r.bodyDone, r.err = result.StreamEnd, err
 	}
 }
 
 func (r *streamReader) Close() error {
-	if r.closed {
+	if r.stream == nil {
 		return nil
 	}
-	r.closed = true
-	r.offset, r.available = 0, 0
-	r.err = ErrClosed
-	return r.nativeStream.Close()
+	s := r.stream
+	*r = streamReader{err: ErrClosed}
+	s.release()
+	return nil
 }

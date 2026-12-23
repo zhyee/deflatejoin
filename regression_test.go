@@ -1,6 +1,7 @@
 package dfjoin
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -52,7 +53,7 @@ func (f regressionFormat) wrap(raw, plain []byte) []byte {
 		sum = crc32.ChecksumIEEE(plain)
 	}
 	data := append(f.format.header(), raw...)
-	return append(data, f.format.trailer(sum, uint32(len(plain)))...)
+	return f.format.appendTrailer(data, sum, uint32(len(plain)))
 }
 
 func (f regressionFormat) standard(r io.Reader) (io.ReadCloser, error) {
@@ -221,6 +222,95 @@ func TestRegressionMembersAndHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = z.join(Options{}, bytes.NewReader(dict)); !errors.Is(err, ErrDictionary) {
+		t.Fatal(err)
+	}
+}
+
+func TestRegressionLongGzipHeader(t *testing.T) {
+	f := regressionFormats[0]
+	data := f.pack(t, []byte("ok"), -1)
+	header := bytes.Clone(data[:10])
+	header[3] = 2 | 4 | 8 | 16
+	header = binary.LittleEndian.AppendUint16(header, BufSize+1)
+	header = append(header, bytes.Repeat([]byte{1}, BufSize+1)...)
+	header = append(header, bytes.Repeat([]byte{'x'}, BufSize+5)...)
+	header = append(header, 0, 'c', 0)
+	header = binary.LittleEndian.AppendUint16(header, uint16(crc32.ChecksumIEEE(header)))
+	stream := append(header, data[10:]...)
+	opts := Options{MaxHeaderBytes: int64(len(header))}
+	for _, chunk := range []int{1, 257, BufSize} {
+		out, err := f.join(opts, chunkReader{bytes.NewReader(stream), chunk})
+		if err != nil {
+			t.Fatal(chunk, err)
+		}
+		assertStandard(t, f, out, []byte("ok"))
+	}
+	for _, limit := range []int64{BufSize, BufSize + 100, opts.MaxHeaderBytes - 1} {
+		if _, err := f.read(stream, Options{MaxHeaderBytes: limit}); !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("header limit %d: %v", limit, err)
+		}
+	}
+	stream[BufSize+100] ^= 1
+	if _, err := f.read(stream, opts); !errors.Is(err, ErrHeader) {
+		t.Fatalf("corrupt header: %v", err)
+	}
+}
+
+func TestRegressionStreamReuse(t *testing.T) {
+	for _, f := range regressionFormats {
+		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
+			plain := bytes.Repeat([]byte("reuse"), BufSize)
+			data := f.pack(t, plain, -1)
+			old, err := newReader(bytes.NewReader(data), f.format, Options{MaxUncompressedBytes: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = io.ReadFull(old, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			if err = old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			current, err := newReader(bytes.NewReader(data), f.format, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer current.Close()
+			if err = old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = old.(io.WriterTo).WriteTo(io.Discard); !errors.Is(err, ErrClosed) {
+				t.Fatalf("stale reader: %v", err)
+			}
+			got, err := io.ReadAll(current)
+			if err != nil || !bytes.Equal(got, plain) {
+				t.Fatalf("active reader: %d bytes, %v", len(got), err)
+			}
+		})
+	}
+}
+
+func TestRegressionBufferedDestination(t *testing.T) {
+	f := regressionFormats[0]
+	data := f.pack(t, []byte("ok"), -1)
+	if err := ConcatGzip(regressionWriter{err: io.ErrClosedPipe}, bytes.NewReader(data)); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
+	var dst bytes.Buffer
+	w := bufio.NewWriter(&dst)
+	if err := ConcatGzip(w, bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	assertStandard(t, f, dst.Bytes(), []byte("ok"))
+	dst.Reset()
+	if _, err := w.WriteString("still open"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil || dst.String() != "still open" {
+		t.Fatalf("caller writer after concat: %q, %v", dst.String(), err)
+	}
+	if err := ConcatGzip(io.Discard, bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
 }

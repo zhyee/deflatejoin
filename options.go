@@ -37,15 +37,15 @@ type budget struct {
 	members    int64
 }
 
-func newBudget(opts Options) (*budget, error) {
+func newBudget(opts Options) (budget, error) {
 	if opts.MaxUncompressedBytes < 0 || opts.MaxHeaderBytes < 0 ||
 		opts.MaxCompressedBytes < 0 || opts.MaxMembers < 0 {
-		return nil, ErrInvalidOptions
+		return budget{}, ErrInvalidOptions
 	}
 	if opts.Context == nil {
 		opts.Context = context.Background()
 	}
-	return &budget{Options: opts}, nil
+	return budget{Options: opts}, nil
 }
 
 func (b *budget) check() error { return b.Context.Err() }

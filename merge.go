@@ -5,44 +5,44 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	zlib "github.com/zhyee/zlib-go"
 )
 
 func concat(w io.Writer, format streamFormat, opts Options, inputs []io.Reader) error {
 	if len(inputs) == 0 {
 		return errors.New("empty sources")
 	}
-	b, err := newBudget(opts)
+	s, err := acquireStream(nil, opts)
 	if err != nil {
 		return err
 	}
-	if err = b.check(); err != nil {
-		return err
+	defer s.release()
+	// Preserve NewWriter's flush behavior for a caller-owned buffered writer.
+	out := &s.writer
+	if bw, ok := w.(*bufio.Writer); ok {
+		out = bufio.NewWriter(bw)
+	} else {
+		s.sink.dst = w
+		out.Reset(&s.sink)
 	}
-	s, err := newNative(nil, b)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	out := bufio.NewWriter(w)
 	if _, err = out.Write(format.header()); err != nil {
 		return err
 	}
 	var sum, size uint32
-	if format == zlibFormat {
-		sum = 1
-	}
 	for i, input := range inputs {
-		s.input.r = input
-		s.input.pos, s.input.end, s.input.pending = 0, 0, nil
+		s.input.setSource(input)
 		for member := 0; ; member++ {
-			if err = format.readHeader(&s.input); err != nil {
+			if err = s.startMember(format); err != nil {
 				return fmt.Errorf("input %d member %d header: %w", i, member, err)
 			}
 			memberSum, memberSize, ex := s.copyMember(out, format)
 			if ex != nil {
 				return fmt.Errorf("input %d member %d: %w", i, member, ex)
 			}
-			if format == gzipFormat {
+			if s.input.budget.members == 1 {
+				sum = memberSum
+			} else if format == gzipFormat {
 				sum = IEEECrc32Combine(sum, memberSum, memberSize)
 			} else {
 				sum = Adler32Combine(sum, memberSum, memberSize)
@@ -62,35 +62,28 @@ func concat(w io.Writer, format streamFormat, opts Options, inputs []io.Reader) 
 	}
 	// Every copied member is non-final and byte aligned. Finish with an empty
 	// stored block, so no look-ahead or buffering of an entire member is needed.
-	if _, err = out.Write([]byte{1, 0, 0, 255, 255}); err != nil {
+	if _, err = out.WriteString("\x01\x00\x00\xff\xff"); err != nil {
 		return err
 	}
-	if _, err = out.Write(format.trailer(sum, size)); err != nil {
+	if _, err = out.Write(format.appendTrailer(s.input.scratch[:0], sum, size)); err != nil {
 		return err
 	}
-	if err = b.check(); err != nil {
+	if err = s.input.budget.check(); err != nil {
 		return err
 	}
 	return out.Flush()
 }
 
-func (s *nativeStream) copyMember(w *bufio.Writer, format streamFormat) (uint32, int64, error) {
-	if err := s.reset(); err != nil {
-		return 0, 0, err
-	}
+func (s *stream) copyMember(w *bufio.Writer, format streamFormat) (uint32, int64, error) {
 	in := &s.input
-	if err := in.ensure(); err != nil {
-		return 0, 0, required(err)
-	}
 	start := in.pos
-	lastBlock := in.data[in.pos]&1 != 0
-	in.data[in.pos] &^= 1
-	digest := format.digest()
+	alignedHeader := true
+	sum := format.initialSum()
 	var size int64
 	drain := false
 	for {
 		if in.pos == in.end && !drain {
-			if _, err := w.Write(in.data[start:in.pos]); err != nil {
+			if _, err := w.Write(in.data[start:in.pos:in.pos]); err != nil {
 				return 0, 0, err
 			}
 			if err := in.ensure(); err != nil {
@@ -98,60 +91,54 @@ func (s *nativeStream) copyMember(w *bufio.Writer, format streamFormat) (uint32,
 			}
 			start = in.pos
 		}
-		n, boundary, ended, full, bits, err := s.step(true)
-		drain = full
-		if errors.Is(err, io.ErrNoProgress) && in.pos == in.end {
-			drain = false
-			continue
-		}
+		before := in.pos
+		result, err := s.step(zlib.BlockFlush)
 		if err != nil {
 			return 0, 0, err
 		}
+		// Let the inflater see the original BFINAL before editing the copy.
+		if alignedHeader {
+			in.data[before] &^= 1
+			alignedHeader = false
+		}
+		drain = result.NeedOutput
+		n := result.Produced
 		if err = in.budget.add(n); err != nil {
 			return 0, 0, err
 		}
-		digest.Write(s.output[:n])
+		if n != 0 {
+			sum = format.updateSum(sum, s.output[:n])
+		}
 		size += int64(n)
-		if !boundary {
-			if ended {
+		if !result.BlockEnd {
+			if result.StreamEnd {
 				return 0, 0, errors.New("deflatejoin: missing final block boundary")
 			}
 			continue
 		}
-		if lastBlock {
+		bits := int(result.UnusedBits)
+		if result.LastBlock {
 			if in.pos <= start {
 				return 0, 0, errors.New("deflatejoin: invalid final block position")
 			}
-			if _, err = w.Write(in.data[start : in.pos-1]); err != nil {
+			if _, err = w.Write(in.data[start : in.pos-1 : in.pos-1]); err != nil {
 				return 0, 0, err
 			}
 			if err = alignMember(w, in.data[in.pos-1], bits); err != nil {
 				return 0, 0, err
 			}
-			if err = format.readTrailer(in, digest.Sum32(), size); err != nil {
+			if err = format.readTrailer(in, sum, uint32(size)); err != nil {
 				return 0, 0, err
 			}
-			return digest.Sum32(), size, nil
+			return sum, size, nil
 		}
-		if bits != 0 {
+		alignedHeader = bits == 0
+		if !alignedHeader {
 			if in.pos == 0 {
 				return 0, 0, errors.New("deflatejoin: invalid block position")
 			}
-			mask := byte(int(0x100) >> bits)
-			lastBlock = in.data[in.pos-1]&mask != 0
-			in.data[in.pos-1] &^= mask
-		} else {
-			if in.pos == in.end {
-				if _, err = w.Write(in.data[start:in.pos]); err != nil {
-					return 0, 0, err
-				}
-				if err = in.ensure(); err != nil {
-					return 0, 0, required(err)
-				}
-				start = in.pos
-			}
-			lastBlock = in.data[in.pos]&1 != 0
-			in.data[in.pos] &^= 1
+			// The inflater already holds the next block's BFINAL in its bit buffer.
+			in.data[in.pos-1] &^= 1 << (8 - bits)
 		}
 	}
 }
@@ -172,7 +159,7 @@ func alignMember(w *bufio.Writer, last byte, bits int) error {
 				return err
 			}
 		}
-		_, err := w.Write([]byte{0, 0, 255, 255})
+		_, err := w.WriteString("\x00\x00\xff\xff")
 		return err
 	}
 	for ; bits >= 2; bits -= 2 {

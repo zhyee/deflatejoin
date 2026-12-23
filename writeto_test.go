@@ -43,7 +43,7 @@ type directBufferWriter struct {
 func (w *directBufferWriter) Write(p []byte) (int, error) {
 	w.calls++
 	if len(p) == 0 || len(p) != w.r.available-w.r.offset || &p[0] != &w.r.output[w.r.offset] {
-		w.t.Fatal("Write did not receive the unread native output buffer")
+		w.t.Fatal("Write did not receive the unread output buffer")
 	}
 	return w.Buffer.Write(p)
 }

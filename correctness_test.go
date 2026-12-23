@@ -276,7 +276,7 @@ func TestCorrectnessInflateLimitProbe(t *testing.T) {
 					t.Fatal(err)
 				}
 				got, err := io.ReadAll(r)
-				decoded := uint64(r.(*streamReader).stream.total_out)
+				decoded := r.(*streamReader).size
 				r.Close()
 				if extra == 0 {
 					if err != nil || len(got) != limit {
@@ -331,6 +331,35 @@ func (w *fixtureBits) symbol(s uint) {
 	}
 	w.put(uint(bits.Reverse16(uint16(code)))>>(16-n), n)
 }
+
+func TestCorrectnessFinalHeaderOffsets(t *testing.T) {
+	for _, f := range regressionFormats {
+		for n := 0; n < 8; n++ {
+			// The first fixed block takes 10+9*n bits. Its successor's
+			// BFINAL may already be in the inflater's bit buffer.
+			var w fixtureBits
+			w.put(2, 3)
+			plain := bytes.Repeat([]byte{200}, n)
+			for _, c := range plain {
+				w.symbol(uint(c))
+			}
+			w.symbol(256)
+			w.put(3, 3)
+			w.symbol('x')
+			w.symbol(256)
+			plain = append(plain, 'x')
+			data := f.wrap(w.data, plain)
+			for _, chunk := range []int{1, BufSize} {
+				out, err := f.join(Options{}, chunkReader{bytes.NewReader(data), chunk}, bytes.NewReader(data))
+				if err != nil {
+					t.Fatalf("%s n=%d chunk=%d: %v", f.name, n, chunk, err)
+				}
+				assertStandard(t, f, out, bytes.Repeat(plain, 2))
+			}
+		}
+	}
+}
+
 func windowFixture(windowBits, distance int, stored bool) ([]byte, []byte) {
 	plain := make([]byte, distance)
 	for i := range plain {
@@ -407,7 +436,7 @@ func TestCorrectnessDeclaredWindow(t *testing.T) {
 			}
 		}
 	}
-	// Reuse one native stream across different window sizes.
+	// Reuse one inflater across different window sizes.
 	a, pa := windowFixture(8, 256, true)
 	b, pb := windowFixture(15, 32768, false)
 	for _, reverse := range []bool{false, true} {
